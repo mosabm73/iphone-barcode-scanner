@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Barcode Scanner</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 18px; background: #f3f5f7; color: #17221c; }
+    main { max-width: 560px; margin: 20px auto; padding: 22px; background: #fff; border-radius: 18px; box-shadow: 0 5px 24px #0000000d; }
+    h1 { margin: 4px 0 8px; color: #174a36; text-align: center; font-size: 28px; }
+    p { text-align: center; line-height: 1.45; color: #53615a; }
+    #reader { width: 100%; margin: 18px auto; overflow: hidden; border-radius: 12px; }
+    #status { margin: 16px 0; padding: 14px; background: #eef5f0; border-radius: 12px; text-align: center; overflow-wrap: anywhere; min-height: 52px; }
+    #barcode { display: block; margin-top: 8px; font-size: 24px; font-weight: 700; letter-spacing: .5px; color: #174a36; }
+    button { width: 100%; border: 0; border-radius: 11px; padding: 15px; margin-top: 10px; background: #176b47; color: white; font-size: 17px; font-weight: 700; }
+    button.secondary { background: #59665f; }
+    button:disabled { opacity: .45; }
+    .hint { font-size: 13px; }
+    .ok { color: #176b47; font-weight: 700; }
+    .err { color: #a12622; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Barcode Scanner</h1>
+  <p>Scan one product barcode at a time. Each successful scan is saved to your Google Sheet.</p>
+  <div id="reader"></div>
+  <div id="status" role="status" aria-live="polite">Ready. Tap Start Camera Scanner.</div>
+  <button id="startBtn" type="button">Start Camera Scanner</button>
+  <button id="nextBtn" class="secondary" type="button" disabled>Scan Next Barcode</button>
+  <p class="hint">Use the rear camera. Keep the barcode inside the scanning frame.</p>
+</main>
+
+<script>
+  // Google Apps Script Web App endpoint supplied by the user.
+  const WEB_APP_URL = "https://script.google.com/macros/s/AKfycbxZcjffiYr6jG1cSj6NSBhD_GbOSpSoHlEJFDPuapsdwaHIfRCWlpwR8FqYme1ZtJu1/exec";
+
+  let scanner = null;
+  let scanning = false;
+  let saving = false;
+
+  const statusBox = document.getElementById("status");
+  const startBtn = document.getElementById("startBtn");
+  const nextBtn = document.getElementById("nextBtn");
+
+  function show(message, className = "") {
+    statusBox.className = className;
+    statusBox.textContent = message;
+  }
+
+  function saveBarcode(barcode) {
+    if (saving) return;
+    saving = true;
+    startBtn.disabled = true;
+    nextBtn.disabled = true;
+    show("Saving barcode: " + barcode);
+
+    // JSONP is used because Apps Script responses may not allow cross-origin fetch.
+    const callbackName = "barcodeCallback_" + Date.now();
+    const script = document.createElement("script");
+    let finished = false;
+
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      delete window[callbackName];
+      script.remove();
+      clearTimeout(timeout);
+      saving = false;
+      startBtn.disabled = false;
+      nextBtn.disabled = false;
+    };
+
+    const timeout = setTimeout(() => {
+      cleanup();
+      show("No response from Google Sheets. Check your deployment and internet connection, then try again.", "err");
+    }, 20000);
+
+    window[callbackName] = (response) => {
+      cleanup();
+      if (response && response.success) {
+        show("Saved successfully. Spreadsheet row: " + response.row + ". Barcode: " + response.barcode, "ok");
+      } else {
+        show("Save failed: " + (response && response.error ? response.error : "Unknown server response"), "err");
+      }
+    };
+
+    script.onerror = () => {
+      cleanup();
+      show("Could not reach the Google Apps Script URL. Verify that the Web App deployment is accessible to the scanner.", "err");
+    };
+
+    const url = new URL(WEB_APP_URL);
+    url.searchParams.set("barcode", barcode);
+    url.searchParams.set("callback", callbackName);
+    url.searchParams.set("_", String(Date.now()));
+    script.src = url.toString();
+    document.body.appendChild(script);
+  }
+
+  async function stopScanner() {
+    if (scanner && scanning) {
+      try { await scanner.stop(); } catch (e) {}
+      scanning = false;
+    }
+  }
+
+  async function startScanner() {
+    if (scanning || saving) return;
+    startBtn.disabled = true;
+    nextBtn.disabled = true;
+    show("Requesting camera access...");
+
+    try {
+      if (!window.isSecureContext) {
+        throw new Error("This page must be opened over HTTPS (GitHub Pages provides HTTPS).");
+      }
+      if (!scanner) scanner = new Html5Qrcode("reader");
+
+      await scanner.start(
+        { facingMode: "environment" },
+        {
+          fps: 10,
+          qrbox: (viewfinderWidth, viewfinderHeight) => {
+            const width = Math.min(Math.floor(viewfinderWidth * 0.88), 340);
+            return { width, height: Math.min(150, Math.floor(width * 0.55)) };
+          },
+          formatsToSupport: [
+            Html5QrcodeSupportedFormats.EAN_13,
+            Html5QrcodeSupportedFormats.EAN_8,
+            Html5QrcodeSupportedFormats.UPC_A,
+            Html5QrcodeSupportedFormats.UPC_E,
+            Html5QrcodeSupportedFormats.CODE_128,
+            Html5QrcodeSupportedFormats.CODE_39,
+            Html5QrcodeSupportedFormats.ITF,
+            Html5QrcodeSupportedFormats.QR_CODE
+          ]
+        },
+        async (decodedText) => {
+          if (!scanning || saving) return;
+          show("Barcode detected: " + decodedText + ". Stopping camera...");
+          // Stop the camera before saving; keep the scan single-shot.
+          try { await scanner.stop(); } catch (e) {}
+          scanning = false;
+          saveBarcode(decodedText);
+        },
+        () => {}
+      );
+
+      scanning = true;
+      show("Camera is ready. Point it at one barcode.");
+      startBtn.disabled = true;
+      nextBtn.disabled = true;
+    } catch (error) {
+      scanning = false;
+      startBtn.disabled = false;
+      nextBtn.disabled = true;
+      show("Camera error: " + (error && error.message ? error.message : error) + ". Check browser camera permission and open this page in Chrome or Safari.", "err");
+    }
+  }
+
+  startBtn.addEventListener("click", startScanner);
+  nextBtn.addEventListener("click", startScanner);
+  window.addEventListener("pagehide", stopScanner);
+</script>
+</body>
+</html>
